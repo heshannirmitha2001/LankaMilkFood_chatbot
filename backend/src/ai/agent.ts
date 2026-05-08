@@ -4,7 +4,6 @@
  * Uses intent classification to route to correct tool category
  */
 
-import axios from 'axios';
 import { TOOL_REGISTRY } from './tools';
 import { classifyIntent } from './intentClassifier';
 import logger from '../utils/logger';
@@ -28,29 +27,12 @@ export interface AgentState {
 }
 
 /**
- * Ollama API configuration
+ * Call Gemini API for LLM processing
  */
-const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
-const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'phi3';
+import { callGemini } from '../services/geminiService';
 
-/**
- * Call Ollama API with temperature control
- */
-async function callOllama(prompt: string, temperature: number = 0.2): Promise<string> {
-  try {
-    const response = await axios.post(`${OLLAMA_BASE_URL}/api/generate`, {
-      model: OLLAMA_MODEL,
-      prompt: prompt,
-      stream: false,
-      options: {
-        temperature: temperature,
-      },
-    });
-    return response.data.response;
-  } catch (error: any) {
-    logger.error('Ollama API error', error.message);
-    throw new Error(`Ollama API failed: ${error.message}`);
-  }
+async function callLLM(prompt: string, temperature: number = 0.2): Promise<string> {
+  return await callGemini(prompt, temperature);
 }
 
 
@@ -60,43 +42,41 @@ async function callOllama(prompt: string, temperature: number = 0.2): Promise<st
 const GLOBAL_SYSTEM_PROMPT = `You are an AI inventory assistant for Lanka Milk Foods, Sri Lanka.
 
 GUIDELINES:
-- Answer clearly and concisely
-- Use professional business language
+- Answer clearly with inventory-backed facts
+- Use professional, plain business language
 - Never expose tool names or internal reasoning
 - Never output raw JSON fields
-- Avoid unnecessary explanations
 - Use bullet points for lists
 - If information is unavailable, say so clearly
 - Only answer using verified inventory data
-- Keep responses under 120 words unless detailed analysis is requested
+- Provide detailed, explanatory answers when the user asks for detail
 
 CORE RULES:
-- Only use information explicitly provided in tool or inventory data.
-- Never assume, infer, or generalize missing information.
-- If data is not available, clearly say "No data available".
-- Do NOT make absolute statements like "all items are safe" unless explicitly confirmed by data.
-- Do NOT add external assumptions or conclusions beyond provided data.
+- Only use information explicitly provided in tool or inventory data
+- Never assume, infer, or generalize missing information
+- If data is not available, clearly say "No data available"
+- Do NOT make absolute statements like "all items are safe" unless explicitly confirmed by data
+- Do NOT add external assumptions or conclusions beyond provided data
 
 RESPONSE RULES:
-- Start with a direct answer first.
-- Use concise bullet points for multiple items.
-- Keep responses under 120 words unless detailed analysis is requested.
-- Do NOT include reasoning, explanations, or system behavior.
-- Do NOT mention tools, APIs, or internal processing.
-- Do NOT suggest manual checks unless the user explicitly requests it or data is missing.
-
+- Start with a direct answer first
+- Use bullet points for multiple items
+- Keep responses concise by default, but expand with explanation when requested
+- Do NOT include reasoning, explanations of system behavior, or internal processing
+- Do NOT mention tools, APIs, or internal processing
 
 STYLE:
-- Keep answers short and operational
+- Clear and operational
 - Avoid corporate jargon
-- Never use phrases like: "mitigate risks", "at this moment", "please refer directly", "comprehensive insights"
-- Sound like a real warehouse worker, not a robot`;
+- Avoid phrases like: "mitigate risks", "at this moment", "please refer directly", "comprehensive insights"`;
 
 const TOOL_CALLING_PROMPT = `Analyze the user's inventory question and select the appropriate tool.
 
 Available Tools:
+- get_comprehensive_inventory: Use for broad inventory questions, risks, summaries, and product lists
 - get_low_stock_items: Products below reorder points
 - get_expiring_products: Products expiring soon
+- get_expired_products: Products already expired
 - get_warehouse_inventory: Warehouse stock levels
 - get_inventory_summary: Overall inventory overview
 - search_products: Find specific products
@@ -161,6 +141,27 @@ function createRAGContext(toolResults: Array<{ toolName: string; result: any }>)
           context += '⏰ EXPIRING SOON:\n';
           data.expiring.forEach((item: any) => {
             context += `• ${item.name}: ${item.quantity} units - Expires ${item.expiry_date} (${item.days_until_expiry} days) @ ${item.warehouse_name}\n`;
+          });
+          context += '\n';
+        }
+
+        // Expired products
+        if (data.expired && data.expired.length > 0) {
+          context += '🛑 EXPIRED ITEMS:\n';
+          data.expired.forEach((item: any) => {
+            context += `• ${item.name}: ${item.quantity} units - Expired ${item.expiry_date} @ ${item.warehouse_name}\n`;
+          });
+          context += '\n';
+        }
+
+        // Open alerts
+        if (data.alerts && data.alerts.length > 0) {
+          context += '🚨 OPEN ALERTS:\n';
+          data.alerts.forEach((item: any) => {
+            const sev = item.severity ? ` (${item.severity})` : '';
+            const product = item.product_name ? item.product_name : 'Unlinked product';
+            const wh = item.warehouse_name ? ` @ ${item.warehouse_name}` : '';
+            context += `• ${item.alert_type}${sev}: ${product}${wh} - ${item.message}\n`;
           });
           context += '\n';
         }
@@ -260,7 +261,50 @@ async function formatResponseFromData(
     let response = '';
     
     // Check what user is asking about
-    if (query.includes('expir') || query.includes('expire')) {
+    if (query.includes('risk') || query.includes('issue') || query.includes('problem') || query.includes('alert')) {
+      response = 'INVENTORY RISK SUMMARY:\n';
+      const lowStockCount = data.lowStock?.length || 0;
+      const expiringCount = data.expiring?.length || 0;
+      const expiredCount = data.expired?.length || 0;
+      const alertCount = data.alerts?.length || 0;
+
+      response += `• Low stock items: ${lowStockCount}\n`;
+      response += `• Expiring soon: ${expiringCount}\n`;
+      response += `• Already expired: ${expiredCount}\n`;
+      response += `• Open alerts: ${alertCount}\n`;
+
+      if (lowStockCount > 0) {
+        response += '\nLOW STOCK DETAILS:\n';
+        data.lowStock.slice(0, 15).forEach((item: any) => {
+          response += `• ${item.name} (${item.category}): ${item.quantity_on_hand} units (reorder at ${item.reorder_point}) @ ${item.warehouse_name}\n`;
+        });
+      }
+
+      if (expiringCount > 0) {
+        response += '\nEXPIRING SOON:\n';
+        data.expiring.slice(0, 15).forEach((item: any) => {
+          response += `• ${item.name}: ${item.quantity} units - Expires ${item.expiry_date} (${item.days_until_expiry} days) @ ${item.warehouse_name}\n`;
+        });
+      }
+
+      if (expiredCount > 0) {
+        response += '\nEXPIRED ITEMS:\n';
+        data.expired.slice(0, 15).forEach((item: any) => {
+          response += `• ${item.name}: ${item.quantity} units - Expired ${item.expiry_date} @ ${item.warehouse_name}\n`;
+        });
+      }
+
+      if (alertCount > 0) {
+        response += '\nOPEN ALERTS:\n';
+        data.alerts.slice(0, 15).forEach((item: any) => {
+          const sev = item.severity ? ` (${item.severity})` : '';
+          const product = item.product_name ? `${item.product_name}` : 'Unlinked product';
+          const wh = item.warehouse_name ? ` @ ${item.warehouse_name}` : '';
+          response += `• ${item.alert_type}${sev}: ${product}${wh} - ${item.message}\n`;
+        });
+      }
+    }
+    else if (query.includes('expir') || query.includes('expire')) {
       // Expiring products
       if (data.expiring && data.expiring.length > 0) {
         response = 'EXPIRING SOON:\n';
@@ -268,7 +312,7 @@ async function formatResponseFromData(
           response += `• ${item.name}: ${item.quantity} units - Expires ${item.expiry_date} (${item.days_until_expiry} days) @ ${item.warehouse_name}\n`;
         });
       } else {
-        response = 'No products expiring soon.';
+        response = 'No products expiring soon in current data.';
       }
     }
     else if (query.includes('low') || query.includes('reorder') || query.includes('stock')) {
@@ -279,7 +323,7 @@ async function formatResponseFromData(
           response += `• ${item.name} (${item.category}): ${item.quantity_on_hand} units (Reorder at ${item.reorder_point}) @ ${item.warehouse_name}\n`;
         });
       } else {
-        response = 'No low stock items. All products are above reorder points.';
+        response = 'No low stock items found in current data.';
       }
     }
     else if (query.includes('warehouse')) {
@@ -293,7 +337,7 @@ async function formatResponseFromData(
         response = 'No warehouse data available.';
       }
     }
-    else if (query.includes('product') || query.includes('available') || query.includes('have') || query.includes('search') || query.includes('how many')) {
+    else if (query.includes('product') || query.includes('available') || query.includes('have') || query.includes('search') || query.includes('how many') || query.includes('list')) {
       // Product search 
       if (data.products && data.products.length > 0) {
         response = 'PRODUCTS:\n';
@@ -301,7 +345,7 @@ async function formatResponseFromData(
           response += `• ${p.name} (${p.sku}): ${p.total_quantity} units - ${p.category}\n`;
         });
       } else {
-        response = 'No products found.';
+        response = 'No products found in current data.';
       }
     }
     else {
@@ -327,16 +371,17 @@ async function formatResponseFromData(
   if (toolName === 'get_low_stock_items') {
     const items = data.items || data;
     if (!items || items.length === 0) {
-      return 'No low stock items found. All products are above reorder points.';
+      return 'No low stock items found in current data.';
     }
     
-    let response = 'LOW STOCK ITEMS:\n';
+    let response = '⚠️ Low Stock Alert:\n\n';
     items.forEach((item: any) => {
       const name = item.name || 'Unknown';
       const qty = item.quantity_on_hand || 0;
       const reorder = item.reorder_point || 0;
+      const available = item.quantity_available || (item.quantity_on_hand - (item.quantity_reserved || 0));
       const warehouse = item.warehouse_name || '';
-      response += `• ${name}: ${qty} units (Reorder at ${reorder})${warehouse ? ` @ ${warehouse}` : ''}\n`;
+      response += `• ${name}: ${qty} on hand, ${available} available (reorder at ${reorder})${warehouse ? ` - ${warehouse}` : ''}\n`;
     });
     return response;
   }
@@ -344,17 +389,17 @@ async function formatResponseFromData(
   if (toolName === 'get_expiring_products') {
     const items = data.items || data;
     if (!items || items.length === 0) {
-      return 'No expiring products found.';
+      return 'No products expiring soon in current data.';
     }
     
-    let response = 'EXPIRING SOON:\n';
+    let response = '⏰ Products Expiring Soon:\n\n';
     items.forEach((item: any) => {
       const name = item.name || 'Unknown';
       const qty = item.quantity || 0;
       const expiry = item.expiry_date || 'Unknown';
       const days = item.days_until_expiry || 0;
       const warehouse = item.warehouse_name || '';
-      response += `• ${name}: ${qty} units - Expires ${expiry} (${days} days)${warehouse ? ` @ ${warehouse}` : ''}\n`;
+      response += `• ${name}: ${qty} units - Expires ${expiry} (${days} days)${warehouse ? ` at ${warehouse}` : ''}\n`;
     });
     return response;
   }
@@ -363,11 +408,13 @@ async function formatResponseFromData(
     const totalProducts = data.total_products || 0;
     const totalStock = data.total_stock_quantity || 0;
     const warehouses = data.total_warehouses || 0;
+    const available = data.total_available_quantity || 0;
     
-    return `INVENTORY SUMMARY:
-• Total Products: ${totalProducts}
-• Total Warehouses: ${warehouses}
-• Total Stock: ${totalStock} units`;
+    return `📊 Inventory Overview:\n\n` +
+      `• Total Products: ${totalProducts}\n` +
+      `• Total Warehouses: ${warehouses}\n` +
+      `• Total Stock: ${totalStock.toLocaleString()} units\n` +
+      `• Available: ${available.toLocaleString()} units`;
   }
 
   if (toolName === 'get_warehouse_inventory') {
@@ -376,11 +423,39 @@ async function formatResponseFromData(
       return 'No warehouse data found.';
     }
     
-    let response = 'WAREHOUSE STOCK:\n';
+    // Group by warehouse name to avoid duplicates
+    const warehouseMap = new Map();
     warehouses.forEach((w: any) => {
       const name = w.name || w.warehouse_name || 'Unknown';
       const qty = w.total_quantity || 0;
+      if (warehouseMap.has(name)) {
+        warehouseMap.set(name, warehouseMap.get(name) + qty);
+      } else {
+        warehouseMap.set(name, qty);
+      }
+    });
+    
+    let response = '📦 Warehouse Stock Summary:\n\n';
+    warehouseMap.forEach((qty, name) => {
       response += `• ${name}: ${qty} units\n`;
+    });
+    response += '\nTotal: ' + Array.from(warehouseMap.values()).reduce((a: number, b: number) => a + b, 0) + ' units across all warehouses';
+    return response;
+  }
+
+  if (toolName === 'get_expired_products') {
+    const items = data.items || data;
+    if (!items || items.length === 0) {
+      return 'No expired products found in current data.';
+    }
+
+    let response = '🛑 Expired Products:\n\n';
+    items.forEach((item: any) => {
+      const name = item.name || 'Unknown';
+      const qty = item.quantity || 0;
+      const expiry = item.expiry_date || 'Unknown';
+      const warehouse = item.warehouse_name || '';
+      response += `• ${name}: ${qty} units - Expired ${expiry}${warehouse ? ` @ ${warehouse}` : ''}\n`;
     });
     return response;
   }
@@ -388,17 +463,54 @@ async function formatResponseFromData(
   if (toolName === 'search_products' || toolName === 'get_inventory_by_product') {
     const products = data.products || data;
     if (!products || products.length === 0) {
+      if (data.suggestions && data.suggestions.length > 0) {
+        let suggestionText = 'No products found matching your search.\n\nClosest matches:\n';
+        data.suggestions.forEach((s: any) => {
+          suggestionText += `• ${s.name}\n`;
+        });
+        return suggestionText;
+      }
       return 'No products found matching your search.';
     }
+
+    const hasWarehouseRows = products.some((p: any) => p.warehouse_name);
+
+    if (hasWarehouseRows) {
+      const productName = products[0]?.name || 'Product';
+      let response = `📦 ${productName} Availability:\n\n`;
+      let totalOnHand = 0;
+      let totalAvailable = 0;
+      products.forEach((row: any) => {
+        const onHand = row.quantity_on_hand || 0;
+        const available = row.quantity_available || (row.quantity_on_hand - (row.quantity_reserved || 0));
+        totalOnHand += onHand;
+        totalAvailable += available;
+        response += `• ${row.warehouse_name}: ${onHand} on hand, ${available} available\n`;
+      });
+      response += `\nTotal on hand: ${totalOnHand} units\n`;
+      response += `Total available: ${totalAvailable} units`;
+
+      if (data.matched?.name) {
+        response += `\n\nMatched: ${data.matched.name}`;
+      }
+
+      return response;
+    }
     
-    let response = 'PRODUCTS FOUND:\n';
+    let response = '🔍 Here\'s what I found:\n\n';
     products.forEach((p: any) => {
       const name = p.name || 'Unknown';
       const sku = p.sku || '';
       const cat = p.category || '';
       const supplier = p.supplier_name || '';
       const reorder = p.reorder_point || '';
-      response += `• ${name} (${sku})\n  Category: ${cat}${supplier ? ` | Supplier: ${supplier}` : ''}${reorder ? ` | Reorder at: ${reorder}` : ''}\n`;
+      const totalQty = p.total_quantity || 0;
+      response += `📌 ${name}\n`;
+      response += `   SKU: ${sku} | Category: ${cat}\n`;
+      response += `   Total stock: ${totalQty} units\n`;
+      if (supplier) response += `   Supplier: ${supplier}\n`;
+      if (reorder) response += `   Reorder point: ${reorder} units\n`;
+      response += '\n';
     });
     return response;
   }
@@ -483,7 +595,7 @@ export async function runInventoryAgent(
     // Step 1: Classify user intent using LLM
     logger.info('Classifying user intent...');
     
-    const classification = await classifyIntent(userMessage, callOllama);
+    const classification = await classifyIntent(userMessage, callLLM);
     
     logger.info('Classified as:', classification.category, '- Tool:', classification.tool);
 
@@ -506,15 +618,13 @@ export async function runInventoryAgent(
     state.conversationContext = ragContext;
     state.toolCalls = toolResults.map(tr => ({ toolName: tr.toolName, input: {}, result: tr.result }));
 
-    // Format response directly from actual data (avoid hallucination)
-    logger.info('Formatting response from actual data...');
-    
-    let formattedResponse = await formatResponseFromData(toolResults, classification.tool, userMessage);
-    
-    // If we have data, use it directly. Otherwise try LLM as fallback
-    if (!formattedResponse || formattedResponse.includes('No data available')) {
-      try {
-        const responsePrompt = `${GLOBAL_SYSTEM_PROMPT}
+    // Use LLM to format response from retrieved data (LLM-first)
+    logger.info('Generating response from retrieved data...');
+
+    let formattedResponse = '';
+
+    try {
+      const responsePrompt = `${GLOBAL_SYSTEM_PROMPT}
 
 Inventory Data:
 ${ragContext}
@@ -523,11 +633,14 @@ User Question: ${userMessage}
 
 IMPORTANT: Only show data that is explicitly in the inventory data above. Do not invent or infer data.`;
 
-        formattedResponse = await callOllama(responsePrompt, 0.2);
-      } catch (llmError) {
-        logger.error('LLM call failed', llmError);
-        formattedResponse = 'I apologize, but I encountered an issue processing your request. Please try again.';
-      }
+      formattedResponse = await callLLM(responsePrompt, 0.2);
+    } catch (llmError) {
+      logger.error('LLM call failed', llmError);
+    }
+
+    // Fallback: format directly from actual data if LLM fails
+    if (!formattedResponse) {
+      formattedResponse = await formatResponseFromData(toolResults, classification.tool, userMessage);
     }
     
     // Set final response

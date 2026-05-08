@@ -9,6 +9,7 @@ import {
   getLowStockItems,
   getInventoryByProduct,
   getExpiringProducts,
+  getExpiredProducts,
   getWarehouseInventory,
   getAllWarehousesInventory,
   getInventorySummary,
@@ -31,6 +32,72 @@ interface ToolResult {
   success: boolean;
   data?: any;
   error?: string;
+}
+
+interface ProductCandidate {
+  id: number;
+  name: string;
+  sku?: string;
+  category?: string;
+}
+
+function normalizeText(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  const aLen = a.length;
+  const bLen = b.length;
+  if (aLen === 0) return bLen;
+  if (bLen === 0) return aLen;
+
+  const matrix: number[][] = Array.from({ length: aLen + 1 }, () => new Array(bLen + 1).fill(0));
+  for (let i = 0; i <= aLen; i++) matrix[i][0] = i;
+  for (let j = 0; j <= bLen; j++) matrix[0][j] = j;
+
+  for (let i = 1; i <= aLen; i++) {
+    for (let j = 1; j <= bLen; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      matrix[i][j] = Math.min(
+        matrix[i - 1][j] + 1,
+        matrix[i][j - 1] + 1,
+        matrix[i - 1][j - 1] + cost
+      );
+    }
+  }
+
+  return matrix[aLen][bLen];
+}
+
+function similarityScore(a: string, b: string): number {
+  const aNorm = normalizeText(a);
+  const bNorm = normalizeText(b);
+  if (!aNorm || !bNorm) return 0;
+  const maxLen = Math.max(aNorm.length, bNorm.length);
+  if (maxLen === 0) return 0;
+  const distance = levenshteinDistance(aNorm, bNorm);
+  return 1 - distance / maxLen;
+}
+
+function getTopMatches(query: string, products: ProductCandidate[], limit: number = 3) {
+  const scored = products.map((product) => {
+    const nameScore = similarityScore(query, product.name);
+    const skuScore = product.sku ? similarityScore(query, product.sku) : 0;
+    const categoryScore = product.category ? similarityScore(query, product.category) : 0;
+    return {
+      product,
+      score: Math.max(nameScore, skuScore, categoryScore),
+    };
+  });
+
+  return scored
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
 }
 
 /**
@@ -76,20 +143,85 @@ export async function get_inventory_by_product(input: ToolInput): Promise<ToolRe
       results = await getInventoryByProduct(productId);
     } else if (search && search.trim().length > 0) {
       // Search by name/SKU and get stock info
-      const searchResults = await searchProducts(search, 20);
+      const trimmedSearch = String(search).trim();
+      const searchResults = await searchProducts(trimmedSearch, 20);
       
-      // Get inventory for each product
-      const inventoryPromises = searchResults.map(async (product: any) => {
-        const invQuery = `
-          SELECT COALESCE(SUM(quantity_on_hand), 0) as total_stock
-          FROM inventory WHERE product_id = $1
+      if (searchResults.length > 0) {
+        if (searchResults.length === 1) {
+          const matchedProduct = searchResults[0];
+          const detailedInventory = await getInventoryByProduct(matchedProduct.id);
+          return {
+            success: true,
+            data: {
+              search: trimmedSearch,
+              matched: {
+                id: matchedProduct.id,
+                name: matchedProduct.name,
+              },
+              products: detailedInventory,
+              count: detailedInventory.length,
+            },
+          };
+        }
+
+        // Get inventory for each product
+        const inventoryPromises = searchResults.map(async (product: any) => {
+          const invQuery = `
+            SELECT COALESCE(SUM(quantity_on_hand), 0) as total_stock
+            FROM inventory WHERE product_id = $1
+          `;
+          const invResult = await executeQuery(invQuery, [product.id]);
+          return { ...product, total_quantity: invResult[0]?.total_stock || 0 };
+        });
+        
+        results = await Promise.all(inventoryPromises);
+        logger.info('Search results with stock:', results.length);
+      } else {
+        // Fuzzy match fallback for typos
+        const catalogQuery = `
+          SELECT id, name, sku, category
+          FROM products
         `;
-        const invResult = await executeQuery(invQuery, [product.id]);
-        return { ...product, total_quantity: invResult[0]?.total_stock || 0 };
-      });
-      
-      results = await Promise.all(inventoryPromises);
-      logger.info('Search results with stock:', results.length);
+        const catalog = await executeQuery(catalogQuery) as ProductCandidate[];
+        const matches = getTopMatches(trimmedSearch, catalog, 3);
+
+        if (matches.length > 0 && matches[0].score >= 0.72) {
+          const bestMatch = matches[0].product;
+          results = await getInventoryByProduct(bestMatch.id);
+          return {
+            success: true,
+            data: {
+              search: trimmedSearch,
+              matched: {
+                id: bestMatch.id,
+                name: bestMatch.name,
+                score: Number(matches[0].score.toFixed(2)),
+              },
+              suggestions: matches.map((m) => ({
+                id: m.product.id,
+                name: m.product.name,
+                score: Number(m.score.toFixed(2)),
+              })),
+              products: results,
+              count: results.length,
+            },
+          };
+        }
+
+        return {
+          success: true,
+          data: {
+            search: trimmedSearch,
+            products: [],
+            count: 0,
+            suggestions: matches.map((m) => ({
+              id: m.product.id,
+              name: m.product.name,
+              score: Number(m.score.toFixed(2)),
+            })),
+          },
+        };
+      }
     } else {
       return { success: false, error: 'product_id or search is required' };
     }
@@ -319,8 +451,11 @@ export const TOOL_SCHEMAS = [
           type: 'number',
           description: 'The product ID to retrieve inventory for (required)',
         },
+        search: {
+          type: 'string',
+          description: 'Optional: product name, SKU, or category search term',
+        },
       },
-      required: ['product_id'],
     },
   },
   {
@@ -334,6 +469,19 @@ export const TOOL_SCHEMAS = [
           type: 'number',
           description: 'Number of days to look ahead. Default is 7 days.',
         },
+        warehouse_id: {
+          type: 'number',
+          description: 'Optional: Filter by specific warehouse ID',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_expired_products',
+    description: 'Finds products that are already expired.',
+    inputSchema: {
+      type: 'object',
+      properties: {
         warehouse_id: {
           type: 'number',
           description: 'Optional: Filter by specific warehouse ID',
@@ -497,7 +645,8 @@ export async function answer_general_question(input: ToolInput): Promise<ToolRes
 export async function get_expired_products(input: ToolInput): Promise<ToolResult> {
   try {
     logger.info('Executing get_expired_products');
-    const result = await getExpiringProducts(0); // 0 days = already expired
+    const warehouseId = input.warehouse_id;
+    const result = await getExpiredProducts(warehouseId);
     return {
       success: true,
       data: {

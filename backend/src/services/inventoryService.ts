@@ -155,6 +155,53 @@ export async function getExpiringProducts(
 }
 
 /**
+ * Get already expired products
+ */
+export async function getExpiredProducts(
+  warehouseId?: number
+): Promise<any[]> {
+  try {
+    let query = `
+      SELECT 
+        et.id,
+        p.id as product_id,
+        p.name,
+        p.sku,
+        p.category,
+        w.id as warehouse_id,
+        w.name as warehouse_name,
+        w.city,
+        et.batch_number,
+        et.manufacturing_date,
+        et.expiry_date,
+        et.quantity,
+        (CURRENT_DATE - et.expiry_date) as days_expired
+      FROM expiry_tracking et
+      JOIN products p ON et.product_id = p.id
+      JOIN warehouses w ON et.warehouse_id = w.id
+      WHERE (et.is_expired = true OR et.expiry_date < CURRENT_DATE)
+      AND w.is_active = true
+    `;
+
+    const params: any[] = [];
+
+    if (warehouseId) {
+      query += ` AND w.id = $1`;
+      params.push(warehouseId);
+    }
+
+    query += ` ORDER BY et.expiry_date ASC, p.name ASC`;
+
+    const results = await executeQuery(query, params);
+    logger.info(`Retrieved ${results.length} expired products`);
+    return results;
+  } catch (error) {
+    logger.error('Error retrieving expired products', error);
+    throw new DatabaseError('Failed to retrieve expired products');
+  }
+}
+
+/**
  * Get warehouse inventory summary
  */
 export async function getWarehouseInventory(
@@ -444,6 +491,23 @@ export async function getComprehensiveInventory(): Promise<any> {
     `;
     const expiring = await executeQuery(expiringQuery);
 
+    // 4b. Get expired products
+    const expiredQuery = `
+      SELECT 
+        p.name, p.sku, p.category,
+        et.expiry_date,
+        et.batch_number,
+        et.quantity,
+        w.name as warehouse_name,
+        (CURRENT_DATE - et.expiry_date) as days_expired
+      FROM expiry_tracking et
+      JOIN products p ON et.product_id = p.id
+      JOIN warehouses w ON et.warehouse_id = w.id
+      WHERE (et.is_expired = true OR et.expiry_date < CURRENT_DATE)
+      ORDER BY et.expiry_date ASC
+    `;
+    const expired = await executeQuery(expiredQuery);
+
     // 5. Get warehouse inventory
     const warehouseQuery = `
       SELECT 
@@ -470,13 +534,29 @@ export async function getComprehensiveInventory(): Promise<any> {
     `;
     const suppliers = await executeQuery(suppliersQuery);
 
+    // 7. Get open alerts
+    const alertsQuery = `
+      SELECT 
+        a.id, a.alert_type, a.severity, a.message, a.created_at,
+        p.name as product_name,
+        w.name as warehouse_name
+      FROM alerts a
+      LEFT JOIN products p ON a.product_id = p.id
+      LEFT JOIN warehouses w ON a.warehouse_id = w.id
+      WHERE a.is_resolved = false
+      ORDER BY a.created_at DESC
+    `;
+    const alerts = await executeQuery(alertsQuery);
+
     const result = {
       summary,
       products,
       lowStock,
       expiring,
+      expired,
       warehouses,
       suppliers,
+      alerts,
       timestamp: new Date().toISOString()
     };
 

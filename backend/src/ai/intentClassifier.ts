@@ -23,7 +23,7 @@ export interface IntentClassification {
  */
 export async function classifyIntent(
   userMessage: string,
-  callOllama: (prompt: string, temp?: number) => Promise<string>
+  callLLM: (prompt: string, temp?: number) => Promise<string>
 ): Promise<IntentClassification> {
   // First try keyword-based (faster and more reliable)
   const keywordResult = fallbackClassify(userMessage.toLowerCase(), userMessage);
@@ -34,9 +34,13 @@ export async function classifyIntent(
 Question: "${userMessage}"
 
 Rules:
+- "risk" or "issue" or "problem" or "alert" → get_comprehensive_inventory
+- "available products" or "list products" or "what products" → get_comprehensive_inventory
+- "inventory" or "stock overview" or "summary" → get_comprehensive_inventory
 - "how many" or "stock" or "quantity" → get_inventory_summary
 - "milk powder" or "yogurt" or product name → get_inventory_by_product (extract product name as "search")
 - "expir" → get_expiring_products  
+- "expired" → get_expired_products
 - "low stock" → get_low_stock_items
 - "warehouse" → get_warehouse_inventory
 - "movement" or "received" → get_stock_movements
@@ -46,8 +50,24 @@ Rules:
 Output JSON only: {"tool": "...", "parameters": {...}}`;
 
   try {
-    const response = await callOllama(prompt, 0.2);
-    const parsed = JSON.parse(response);
+    const response = await callLLM(prompt, 0.2);
+    console.log('=== GEMINI INTENT RESPONSE ===');
+    console.log(response);
+    console.log('===============================');
+    
+    // Try to extract JSON from response
+    let parsed: any;
+    try {
+      parsed = JSON.parse(response);
+    } catch {
+      // Try to extract JSON from natural language response
+      const jsonMatch = response.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        parsed = JSON.parse(jsonMatch[0]);
+      } else {
+        throw new Error('No valid JSON found');
+      }
+    }
     
     if (parsed.tool && parsed.parameters) {
       return {
@@ -59,6 +79,7 @@ Output JSON only: {"tool": "...", "parameters": {...}}`;
       };
     }
   } catch (error) {
+    console.log('LLM classification error:', error);
     logger.warn('LLM classification failed, using keyword fallback');
   }
   
@@ -82,12 +103,44 @@ function fallbackClassify(query: string, originalMessage: string): IntentClassif
   }
   
   // Expiry
+  if (query.includes('expired')) {
+    return {
+      category: 'Expiry',
+      tool: 'get_expired_products',
+      confidence: 0.85,
+      parameters: {},
+      needsClarification: false
+    };
+  }
+
   if (query.includes('expir') || query.includes('expire') || query.includes('shelf life')) {
     return {
       category: 'Expiry',
       tool: 'get_expiring_products',
       confidence: 0.8,
       parameters: { days: 30 },
+      needsClarification: false
+    };
+  }
+
+  // Risks and alerts
+  if (query.includes('risk') || query.includes('issue') || query.includes('problem') || query.includes('alert')) {
+    return {
+      category: 'Inventory',
+      tool: 'get_comprehensive_inventory',
+      confidence: 0.8,
+      parameters: {},
+      needsClarification: false
+    };
+  }
+
+  // Inventory overview
+  if (query.includes('inventory') || query.includes('stock overview') || query.includes('summary')) {
+    return {
+      category: 'Inventory',
+      tool: 'get_comprehensive_inventory',
+      confidence: 0.75,
+      parameters: {},
       needsClarification: false
     };
   }
@@ -138,6 +191,16 @@ function fallbackClassify(query: string, originalMessage: string): IntentClassif
   
   // Product search - only for specific product queries like "is there X" or "show me X"
   // Not for "how many" which should go to summary
+  if (query.includes('available products') || query.includes('list products') || query.includes('what products')) {
+    return {
+      category: 'Inventory',
+      tool: 'get_comprehensive_inventory',
+      confidence: 0.75,
+      parameters: {},
+      needsClarification: false
+    };
+  }
+
   if (query.includes('available') || query.includes('have there') || query.includes('is there')) {
     return {
       category: 'Inventory',
